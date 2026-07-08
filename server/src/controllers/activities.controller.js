@@ -1,5 +1,11 @@
 import pool from '../config/db.js';
 import { calculateStreak } from '../services/streak.service.js';
+import {
+  isValidIntegerId,
+  validateActivityCategory,
+  validateActivityName,
+  validateLogDate,
+} from '../utils/validation.js';
 
 const toDateKey = (value) => {
   if (value instanceof Date) {
@@ -9,7 +15,27 @@ const toDateKey = (value) => {
   return String(value).slice(0, 10);
 };
 
-const isValidDateKey = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value));
+const sendValidationError = (res, message) => {
+  return res.status(400).json({
+    status: 'error',
+    message,
+  });
+};
+
+const getRequestLogDate = (req) => {
+  return req.body.log_date || req.body.logDate || req.query.date;
+};
+
+const validateActivityIdParam = (req, res) => {
+  const { id } = req.params;
+
+  if (!isValidIntegerId(id)) {
+    sendValidationError(res, 'Activity id must be a valid integer');
+    return null;
+  }
+
+  return Number(id);
+};
 
 export const healthCheck = async (req, res) => {
   try {
@@ -62,7 +88,11 @@ export const getActivities = async (req, res) => {
 
 export const getActivityById = async (req, res) => {
   try {
-    const { id } = req.params;
+    const id = validateActivityIdParam(req, res);
+
+    if (id === null) {
+      return null;
+    }
 
     const [activityResult, logsResult] = await Promise.all([
       pool.query(
@@ -101,20 +131,19 @@ export const getActivityById = async (req, res) => {
 
 export const createActivity = async (req, res) => {
   try {
-    const { name, category = null } = req.body;
+    const { name, category = 'other' } = req.body;
+    const nameError = validateActivityName(name);
+    const categoryError = validateActivityCategory(category);
 
-    if (!name || !String(name).trim()) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Activity name is required',
-      });
+    if (nameError || categoryError) {
+      return sendValidationError(res, nameError || categoryError);
     }
 
     const result = await pool.query(
       `INSERT INTO activities (name, category)
        VALUES ($1, $2)
        RETURNING id, name, category, created_at`,
-      [String(name).trim(), category]
+      [name.trim(), category]
     );
 
     return res.status(201).json({
@@ -137,14 +166,28 @@ export const createActivity = async (req, res) => {
 
 export const updateActivity = async (req, res) => {
   try {
-    const { id } = req.params;
+    const id = validateActivityIdParam(req, res);
+
+    if (id === null) {
+      return null;
+    }
+
     const { name, category } = req.body;
 
-    if (name !== undefined && !String(name).trim()) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'Activity name cannot be empty',
-      });
+    if (name === undefined && category === undefined) {
+      return sendValidationError(
+        res,
+        'At least one of name or category is required'
+      );
+    }
+
+    const nameError = validateActivityName(name, { required: false });
+    const categoryError = validateActivityCategory(category, {
+      required: false,
+    });
+
+    if (nameError || categoryError) {
+      return sendValidationError(res, nameError || categoryError);
     }
 
     const result = await pool.query(
@@ -154,7 +197,7 @@ export const updateActivity = async (req, res) => {
          category = COALESCE($2, category)
        WHERE id = $3
        RETURNING id, name, category, created_at`,
-      [name === undefined ? null : String(name).trim(), category ?? null, id]
+      [name === undefined ? null : name.trim(), category ?? null, id]
     );
 
     if (result.rowCount === 0) {
@@ -180,11 +223,15 @@ export const updateActivity = async (req, res) => {
 };
 
 export const deleteActivity = async (req, res) => {
+  const id = validateActivityIdParam(req, res);
+
+  if (id === null) {
+    return null;
+  }
+
   const client = await pool.connect();
 
   try {
-    const { id } = req.params;
-
     await client.query('BEGIN');
     await client.query('DELETE FROM activity_logs WHERE activity_id = $1', [id]);
 
@@ -224,14 +271,17 @@ export const deleteActivity = async (req, res) => {
 
 export const logActivityCheckIn = async (req, res) => {
   try {
-    const { id } = req.params;
-    const logDate = req.body.logDate || new Date().toISOString().slice(0, 10);
+    const id = validateActivityIdParam(req, res);
 
-    if (!isValidDateKey(logDate)) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'logDate must use YYYY-MM-DD format',
-      });
+    if (id === null) {
+      return null;
+    }
+
+    const logDate = getRequestLogDate(req);
+    const logDateError = validateLogDate(logDate);
+
+    if (logDateError) {
+      return sendValidationError(res, logDateError);
     }
 
     const activityResult = await pool.query(
@@ -286,14 +336,17 @@ export const logActivityCheckIn = async (req, res) => {
 
 export const removeActivityCheckIn = async (req, res) => {
   try {
-    const { id } = req.params;
-    const logDate = req.query.date || req.body.logDate;
+    const id = validateActivityIdParam(req, res);
 
-    if (!isValidDateKey(logDate)) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'date query param or logDate body must use YYYY-MM-DD format',
-      });
+    if (id === null) {
+      return null;
+    }
+
+    const logDate = getRequestLogDate(req);
+    const logDateError = validateLogDate(logDate);
+
+    if (logDateError) {
+      return sendValidationError(res, logDateError);
     }
 
     const result = await pool.query(
@@ -328,12 +381,10 @@ export const removeActivityCheckIn = async (req, res) => {
 export const getActivityHistory = async (req, res) => {
   try {
     const { date } = req.query;
+    const dateError = validateLogDate(date);
 
-    if (!isValidDateKey(date)) {
-      return res.status(400).json({
-        status: 'error',
-        message: 'date query param is required and must use YYYY-MM-DD format',
-      });
+    if (dateError) {
+      return sendValidationError(res, dateError.replace('log_date', 'date'));
     }
 
     const result = await pool.query(
